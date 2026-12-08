@@ -29,7 +29,7 @@ jobs:
           # comparison it is the head of the pull request.
           A_SHA: c164ee5063938d96eec0f6251738c8d375229262
           B_SHA: 4438b3ecd05fb97415b84d000c6bc02d1e95f24b
-          PAIRS: 28-54
+          PAIRS: 12
         run: |
           import json, os
 
