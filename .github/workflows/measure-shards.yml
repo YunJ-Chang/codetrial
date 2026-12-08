@@ -1,0 +1,110 @@
+# Measurement only, for sysprog21/codetrial#954. Lives on a fork branch and is
+# not part of any pull request. The shard job repeats the browser lane of
+# check.yml step for step.
+name: measure-shards
+
+on:
+  push:
+    branches: [measure-shards]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      warmup: ${{ steps.plan.outputs.warmup }}
+      measure: ${{ steps.plan.outputs.measure }}
+    steps:
+      - id: plan
+        shell: python
+        env:
+          # A is the base. For the A/A pilot B is the base too; for the
+          # comparison it is the head of the pull request.
+          A_SHA: c164ee5063938d96eec0f6251738c8d375229262
+          B_SHA: c164ee5063938d96eec0f6251738c8d375229262
+          PAIRS: 1-10
+        run: |
+          import json, os
+
+          shas = {side: os.environ[f"{side}_SHA"] for side in "AB"}
+
+          def jobs(pair):
+              # Alternate which side of a pair is queued first.
+              order = "AB" if pair % 2 else "BA"
+              return [
+                  {"pair": f"p{pair:02d}", "side": side, "shard": f"{n}/3",
+                   "sha": shas[side]}
+                  for side in order
+                  for n in (1, 2, 3)
+              ]
+
+          pairs = []
+          for part in os.environ["PAIRS"].split(","):
+              first, _, last = part.partition("-")
+              pairs += range(int(first), int(last or first) + 1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              warmup = [dict(job, pair="warmup") for job in jobs(1)]
+              measure = [job for pair in pairs for job in jobs(pair)]
+              print(f"warmup={json.dumps(warmup)}", file=out)
+              print(f"measure={json.dumps(measure)}", file=out)
+
+  warmup:
+    name: ${{ matrix.pair }} ${{ matrix.side }} ${{ matrix.shard }}
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.warmup) }}
+    steps: &lane
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install system packages
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ffmpeg
+      - name: Restore vendored bytes
+        id: vendor
+        uses: ./.github/actions/restore-vendor
+      - name: Install node dependencies
+        run: npm ci
+      - name: Install Chromium
+        id: chromium
+        uses: ./.github/actions/chromium
+      - name: Run gates
+        env:
+          BROWSER_SHARD: ${{ matrix.shard }}
+        run: ./scripts/test.sh browser
+      - name: Save vendored bytes
+        if: matrix.pair == 'warmup' && steps.vendor.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: web/vendor
+          key: ${{ steps.vendor.outputs.key }}
+      - name: Save Chromium
+        if: matrix.pair == 'warmup' && steps.chromium.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium.outputs.key }}
+
+  measure:
+    name: ${{ matrix.pair }} ${{ matrix.side }} ${{ matrix.shard }}
+    needs: [plan, warmup]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      # Six runs at a time, under the 20 jobs a free account may run.
+      max-parallel: 18
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.measure) }}
+    steps: *lane
