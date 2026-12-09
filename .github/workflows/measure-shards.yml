@@ -28,8 +28,8 @@ jobs:
           # A is the base. For the A/A pilot B is the base too; for the
           # comparison it is the head of the pull request.
           A_SHA: c164ee5063938d96eec0f6251738c8d375229262
-          B_SHA: 4438b3ecd05fb97415b84d000c6bc02d1e95f24b
-          PAIRS: 12
+          B_SHA: 3773c488b80a107d591f57cabb4a33beb5da1e84
+          PAIRS: 1-27
         run: |
           import json, os
 
