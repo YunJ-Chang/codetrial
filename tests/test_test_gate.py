@@ -682,10 +682,15 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
                 'test("never runs", () => {});'
             )
             reporter = ROOT / "scripts/browser-timing-reporter.mjs"
+            copy = Path(directory) / "browser-times.log"
+            # The same reporter twice, as scripts/test.sh passes it when
+            # BROWSER_TIMES names a file: one copy for the file, one for stdout.
             result = subprocess.run(
                 [
                     "node",
                     "--test",
+                    f"--test-reporter={reporter.as_uri()}",
+                    f"--test-reporter-destination={copy}",
                     f"--test-reporter={reporter.as_uri()}",
                     "--test-reporter-destination=stdout",
                     *(str(Path(directory) / name) for name in [*names, "c.test.mjs"]),
@@ -695,7 +700,11 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
                 timeout=60,
                 check=False,
             )
+            copied = copy.read_text()
         self.assertEqual(result.returncode, 1, result.stderr)
+        # The file holds the lines stdout does, and is not empty.
+        self.assertNotEqual(copied, "")
+        self.assertEqual(copied, result.stdout)
         lines = [line.split() for line in result.stdout.splitlines()]
         self.assertEqual(sorted(line[2] for line in lines), names)
         for marker, seconds, _ in lines:
@@ -863,14 +872,16 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
                 "faster.test.js": 9.0,
             },
         )
+        # A suite that got quicker (faster.test.js) is not reported, and a time
+        # of exactly twice the record (steady.test.js) is not a warning.
         # A warning is a report: the job it runs in stays green.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             result.stdout.splitlines(),
             [
-                "::warning::new.test.js took 12.5s but "
+                "::warning::new.test.js took 12.50s but "
                 "tests/browser/durations.json does not name it",
-                "::warning::slower.test.js took 10.0s but "
+                "::warning::slower.test.js took 10.01s but "
                 "tests/browser/durations.json records 5.0s",
             ],
         )
@@ -908,35 +919,63 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
 
-    def refresh_durations(self, *, failing=None, line=None):
-        """Run the refresh script against a stand-in `gh`; return what it left."""
+    def refresh_tree(self, base, gh_body, *, rebuild=None):
+        """Lay out a tree, a scratch directory and a stand-in `gh`.
+
+        Returns the tree, the scratch directory (TMPDIR, which the script must
+        leave empty), the record and the environment to run the script in.
+        """
+        tree, scratch, bin_dir = base / "tree", base / "tmp", base / "bin"
+        for folder in (tree / "scripts", tree / "tests/browser", scratch, bin_dir):
+            folder.mkdir(parents=True)
+        shutil.copy(
+            ROOT / "scripts/refresh-browser-durations.sh",
+            tree / "scripts/refresh-browser-durations.sh",
+        )
+        if rebuild is None:
+            shutil.copy(
+                ROOT / "scripts/browser-durations.py",
+                tree / "scripts/browser-durations.py",
+            )
+        else:
+            (tree / "scripts/browser-durations.py").write_text(rebuild)
+        (tree / "tests/browser/lobby.test.js").touch()
+        record = tree / "tests/browser/durations.json"
+        record.write_text('{"old": 1.0}')
+        support.write_executable(bin_dir / "gh", "#!/bin/sh\n" + gh_body + "\n")
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "TMPDIR": str(scratch),
+        }
+        return tree, scratch, record, env
+
+    def refresh_durations(self, *, failing=None, line=None, unreadable=False):
+        """Run the refresh script against a stand-in `gh`; return what it left.
+
+        Each run id prints its own time (10.00 for 101, 30.00 for 102), so the
+        median, 20.0, shows that every fetched log reached the rebuild.
+        `unreadable` leaves a log that `cat` cannot read after the others.
+        """
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            tree, scratch, bin_dir = base / "tree", base / "tmp", base / "bin"
-            for folder in (tree / "scripts", tree / "tests/browser", scratch, bin_dir):
-                folder.mkdir(parents=True)
-            for name in ("browser-durations.py", "refresh-browser-durations.sh"):
-                shutil.copy(ROOT / "scripts" / name, tree / "scripts" / name)
-            (tree / "tests/browser/lobby.test.js").touch()
-            record = tree / "tests/browser/durations.json"
-            record.write_text('{"old": 1.0}')
-            support.write_executable(
-                bin_dir / "gh",
-                "#!/bin/sh\n"
+            tree, scratch, record, env = self.refresh_tree(
+                Path(directory),
                 'case $2 in list) printf "%s\\n" 101 102 ;; '
                 'view) [ "$3" = "$FAILING" ] && exit 1; '
-                'echo "$LOGLINE" ;; esac\n',
+                'if [ -n "$LOGLINE" ]; then echo "$LOGLINE"; else '
+                "case $3 in 101) t=10.00 ;; *) t=30.00 ;; esac; "
+                'echo "job step stamp browser-time $t lobby.test.js"; fi; '
+                '[ -z "$UNREADABLE" ] || for d in "$TMPDIR"/browser-durations.*; do '
+                'mkdir -p "$d/zzz.log"; done ;; esac',
             )
             result = subprocess.run(
                 ["sh", str(tree / "scripts/refresh-browser-durations.sh")],
                 cwd=tree,
                 env={
-                    **os.environ,
-                    "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-                    "TMPDIR": str(scratch),
+                    **env,
                     "FAILING": failing or "",
-                    "LOGLINE": line
-                    or "job step stamp browser-time 20.00 lobby.test.js",
+                    "LOGLINE": line or "",
+                    "UNREADABLE": "1" if unreadable else "",
                 },
                 capture_output=True,
                 text=True,
@@ -944,59 +983,70 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
             )
             return (
                 result,
-                record.read_text(),
+                json.loads(record.read_text()),
                 sorted(path.name for path in scratch.iterdir()),
                 sorted(path.name for path in tree.iterdir()),
                 sorted(path.name for path in (tree / "tests/browser").iterdir()),
             )
 
-    def refresh_durations_interrupted(self, hold, sig):
-        """Stop the refresh script with a signal while it holds at `hold`."""
+    def refresh_durations_interrupted(self, hold, sig, *, group=True):
+        """Stop the refresh script with a signal while it holds at `hold`.
+
+        With `group`, the whole process group gets the signal, as a Ctrl-C does.
+        Without it only the shell does, as `timeout` signals it, and the
+        stand-in `gh` finishes normally.
+        """
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            tree, scratch, bin_dir = base / "tree", base / "tmp", base / "bin"
-            for folder in (tree / "scripts", tree / "tests/browser", scratch, bin_dir):
-                folder.mkdir(parents=True)
-            shutil.copy(
-                ROOT / "scripts/refresh-browser-durations.sh",
-                tree / "scripts/refresh-browser-durations.sh",
-            )
-            (tree / "tests/browser/lobby.test.js").touch()
-            record = tree / "tests/browser/durations.json"
-            record.write_text('{"old": 1.0}')
             reached = base / "reached"
             hang = f"touch {shlex.quote(str(reached))}; sleep 30"
+            if not group:
+                hang = f"touch {shlex.quote(str(reached))}; sleep 1"
             line = "job step stamp browser-time 20.00 lobby.test.js"
-            support.write_executable(
-                bin_dir / "gh",
-                "#!/bin/sh\n"
-                'case $2 in list) printf "%s\\n" 101 ;; '
-                f'view) {hang if hold == "fetch" else ":"}; echo "{line}" ;; esac\n',
-            )
             # The rebuild step: stands in for scripts/browser-durations.py.
-            (tree / "scripts/browser-durations.py").write_text(
+            rebuild = (
                 "import pathlib, time\n"
                 f"pathlib.Path({str(reached)!r}).touch()\n"
                 "time.sleep(30)\n"
             )
+            tree, scratch, record, env = self.refresh_tree(
+                base,
+                'case $2 in list) printf "%s\\n" 101 ;; '
+                f'view) {hang if hold == "fetch" else ":"}; echo "{line}" ;; esac',
+                rebuild=rebuild,
+            )
+            # A shell started with a signal ignored, as under `nohup` or a
+            # script's `&`, cannot trap it, so the signals are reset first.
             process = subprocess.Popen(
-                ["sh", str(tree / "scripts/refresh-browser-durations.sh")],
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, signal, sys\n"
+                    "for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):\n"
+                    "    signal.signal(sig, signal.SIG_DFL)\n"
+                    "os.execvp(sys.argv[1], sys.argv[1:])",
+                    "sh",
+                    str(tree / "scripts/refresh-browser-durations.sh"),
+                ],
                 cwd=tree,
-                env={
-                    **os.environ,
-                    "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-                    "TMPDIR": str(scratch),
-                },
+                env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            deadline = time.monotonic() + 20
-            while not reached.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(reached.exists(), "the script never reached " + hold)
-            os.killpg(process.pid, sig)
-            process.wait(timeout=20)
+            try:
+                deadline = time.monotonic() + 20
+                while not reached.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(reached.exists(), "the script never reached " + hold)
+                os.kill(process.pid, sig) if not group else os.killpg(process.pid, sig)
+                process.wait(timeout=20)
+            finally:
+                # A hung stand-in outlives the temporary directory otherwise.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             return (
                 process.returncode,
                 json.loads(record.read_text()),
@@ -1006,7 +1056,7 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
 
     def test_refresh_browser_durations_cleans_up_when_interrupted(self):
         # dash, which is /bin/sh on Debian and Ubuntu, runs no EXIT trap for a
-        # signal, so each signal has to be named.
+        # signal, so each signal has to make the shell exit.
         for hold in ("fetch", "rebuild"):
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 with self.subTest(hold=hold, sig=sig.name):
@@ -1018,31 +1068,46 @@ printf 'python:%s\\n' "$*" >> "$CALLS"
                     self.assertEqual(scratch, [])
                     self.assertEqual(browser, ["durations.json", "lobby.test.js"])
 
+    def test_refresh_browser_durations_stops_when_only_the_shell_is_signaled(self):
+        # The handler must end the script, not return to the next command.
+        for sig, status in (
+            (signal.SIGHUP, 129),
+            (signal.SIGINT, 130),
+            (signal.SIGTERM, 143),
+        ):
+            with self.subTest(sig=sig.name):
+                got, record, scratch, browser = self.refresh_durations_interrupted(
+                    "fetch", sig, group=False
+                )
+                self.assertEqual(got, status)
+                self.assertEqual(record, {"old": 1.0})
+                self.assertEqual(scratch, [])
+                self.assertEqual(browser, ["durations.json", "lobby.test.js"])
+
     def test_refresh_browser_durations_replaces_the_record(self):
         result, record, scratch, tree, browser = self.refresh_durations()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(record), {"lobby.test.js": 20.0})
+        # The median of 10.00 and 30.00: both fetched logs reached the rebuild.
+        self.assertEqual(record, {"lobby.test.js": 20.0})
         self.assertEqual((scratch, tree), ([], ["scripts", "tests"]))
         # No staged copy of the record is left beside it either.
         self.assertEqual(browser, ["durations.json", "lobby.test.js"])
 
-    def test_refresh_browser_durations_cleans_up_a_rebuild_that_fails(self):
-        # The logs are fetched, so the new record has been started when it fails.
-        result, record, scratch, tree, browser = self.refresh_durations(
-            line="nothing to see"
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads(record), {"old": 1.0})
-        self.assertEqual((scratch, tree), ([], ["scripts", "tests"]))
-        self.assertEqual(browser, ["durations.json", "lobby.test.js"])
-
-    def test_refresh_browser_durations_leaves_nothing_after_a_failure(self):
-        result, record, scratch, tree, browser = self.refresh_durations(failing="102")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads(record), {"old": 1.0})
-        self.assertEqual((scratch, tree), ([], ["scripts", "tests"]))
-        # No staged copy of the record is left beside it either.
-        self.assertEqual(browser, ["durations.json", "lobby.test.js"])
+    def test_refresh_browser_durations_keeps_the_record_after_a_failure(self):
+        # A fetch that fails, a rebuild that fails once the logs are in, and a
+        # log that cannot be read after valid timings went through.
+        for given in (
+            {"failing": "102"},
+            {"line": "nothing to see"},
+            {"unreadable": True},
+        ):
+            with self.subTest(**given):
+                result, record, scratch, tree, browser = self.refresh_durations(**given)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(record, {"old": 1.0})
+                self.assertEqual((scratch, tree), ([], ["scripts", "tests"]))
+                # No staged copy of the record is left beside it either.
+                self.assertEqual(browser, ["durations.json", "lobby.test.js"])
 
     def test_browser_shards_assume_the_concurrency_node_is_given(self):
         script = (ROOT / "scripts/browser-shards.py").read_text()

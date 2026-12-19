@@ -541,7 +541,7 @@ jobs:
       # wrote and changes no shard, and `continue-on-error` keeps a fault in the
       # comparison from turning a green lane red.
       - name: Compare browser suite times with the record
-        if: matrix.lane == 'browser'
+        if: matrix.lane == 'browser' && matrix.shard
         continue-on-error: true
         env:
           # The path `Run gates` gave scripts/test.sh as BROWSER_TIMES.

@@ -23,16 +23,26 @@ case $runs in
 esac
 
 record=tests/browser/durations.json
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/browser-durations.XXXXXX")
 new=
-trap 'rm -rf "$work"; [ -z "$new" ] || rm -f "$new"' EXIT HUP INT TERM
+
+# Cleanup stays on EXIT, and each signal exits so that it runs in dash, bash and
+# the like, and the script stops instead of resuming after the handler.
+trap 'rm -rf "$work"; [ -z "$new" ] || rm -f "$new"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ids=$(gh run list --workflow check.yml --branch main --event push \
     --status success --limit "$runs" --json databaseId -q '.[].databaseId')
 for id in $ids; do
     gh run view "$id" --log > "$work/$id.log"
 done
+
+# Joined before the rebuild, so a log that cannot be read stops the refresh
+# instead of leaving a median over what was read.
+cat "$work"/*.log > "$work/all"
 new=$(mktemp "$record.XXXXXX")
-cat "$work"/*.log | python3 scripts/browser-durations.py > "$new"
+python3 scripts/browser-durations.py < "$work/all" > "$new"
 chmod 644 "$new"
 mv "$new" "$record"
